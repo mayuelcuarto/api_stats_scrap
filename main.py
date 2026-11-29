@@ -306,10 +306,19 @@ def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> Lis
 
             for item in raw_stats:
                 stat_id = _parse_int(item.get("type", item.get("id")), -1)
-                label = stat_map.get(stat_id, (item.get("name") or "").lower())
+                item_name = str(item.get("name") or "").lower()
+                label = str(stat_map.get(stat_id, item_name)).lower()
                 raw_val = item.get("value", 0)
 
-                if any(k in label for k in ("remates al arco", "shots on target", "on target")):
+                if stat_id == 4 or label in {
+                    "remates al arco",
+                    "shots on target",
+                    "on target",
+                } or item_name in {
+                    "remates al arco",
+                    "shots on target",
+                    "on target",
+                }:
                     remates_al_arco = _parse_int(raw_val, 0)
                 elif any(k in label for k in ("total remates", "total shots")) or label in {"remates", "shots"}:
                     remates_totales = _parse_int(raw_val, 0)
