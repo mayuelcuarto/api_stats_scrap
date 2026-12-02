@@ -877,6 +877,9 @@ def _extract_players_shots(
                     else:
                         asistencias = asistencias_stat
 
+            if minutos_atajadas:
+                atajadas = len(minutos_atajadas)
+
             if (
                 remates_al_arco > 0
                 or remates_totales > 0

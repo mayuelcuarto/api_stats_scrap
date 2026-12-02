@@ -271,6 +271,7 @@ class CountGoalsByPlayerTests(unittest.TestCase):
             players_by_name["Keeper"]["minutos_atajadas"],
             ["55'", "57'", "60'"],
         )
+        self.assertEqual(players_by_name["Keeper"]["atajadas"], 3)
 
     def test_extracts_penalty_goal_from_nested_365scores_event(self):
         game = {
