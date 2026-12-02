@@ -61,6 +61,217 @@ class CountGoalsByPlayerTests(unittest.TestCase):
 
         self.assertEqual(_count_goals_by_player(game), {"10": 2})
 
+    def test_extracts_goal_minutes_and_excludes_penalty_shootout(self):
+        game = {
+            "stages": [{"id": 11, "name": "Penalties"}],
+            "events": [
+                {
+                    "playerId": 10,
+                    "stageId": 9,
+                    "gameTime": 43,
+                    "gameTimeDisplay": "43'",
+                    "eventType": {"id": 1, "name": "Goal"},
+                },
+                {
+                    "playerId": 10,
+                    "stageId": 11,
+                    "gameTime": 121,
+                    "gameTimeDisplay": "1",
+                    "eventType": {"id": 1, "name": "Goal"},
+                },
+            ],
+            "homeCompetitor": {"id": 30, "name": "Home", "lineups": {"members": []}},
+            "awayCompetitor": {
+                "id": 20,
+                "name": "Away",
+                "lineups": {
+                    "members": [
+                        {"id": 10, "name": "Scorer", "stats": []},
+                    ]
+                },
+            },
+        }
+
+        players = _extract_players_shots({}, game)
+
+        self.assertEqual(len(players), 1)
+        self.assertEqual(players[0]["goles"], 1)
+        self.assertEqual(players[0]["minutos_goles"], ["43'"])
+
+    def test_formats_added_time_when_event_display_is_missing(self):
+        game = {
+            "events": [
+                {
+                    "playerId": 10,
+                    "gameTime": 90,
+                    "addedTime": 3,
+                    "eventType": {"id": 1, "name": "Goal"},
+                }
+            ],
+            "homeCompetitor": {"id": 30, "name": "Home", "lineups": {"members": []}},
+            "awayCompetitor": {
+                "id": 20,
+                "name": "Away",
+                "lineups": {
+                    "members": [
+                        {"id": 10, "name": "Scorer", "stats": []},
+                    ]
+                },
+            },
+        }
+
+        players = _extract_players_shots({}, game)
+
+        self.assertEqual(players[0]["minutos_goles"], ["90+3'"])
+
+    def test_extracts_shot_assist_and_save_minutes(self):
+        game = {
+            "members": [
+                {"id": 10, "name": "Shooter"},
+                {"id": 20, "name": "Assist Player"},
+                {"id": 30, "name": "Keeper"},
+                {"id": 40, "name": "Scorer"},
+            ],
+            "stages": [{"id": 11, "name": "Penalties"}],
+            "events": [
+                {
+                    "playerId": 10,
+                    "gameTimeDisplay": "43'",
+                    "eventType": {"id": 1, "name": "Goal"},
+                },
+                {
+                    "playerId": 40,
+                    "gameTimeDisplay": "61'",
+                    "eventType": {"id": 1, "name": "Goal"},
+                },
+            ],
+            "chartEvents": {
+                "events": [
+                    {
+                        "playerId": 10,
+                        "time": "12'",
+                        "outcome": {"id": 1, "name": "Fallado"},
+                    },
+                    {
+                        "playerId": 10,
+                        "time": "18'",
+                        "outcome": {"id": 2, "name": "Atajado"},
+                    },
+                    {
+                        "playerId": 10,
+                        "time": "20'",
+                        "outcome": {"id": 4, "name": "Bloqueado"},
+                    },
+                    {
+                        "playerId": 10,
+                        "competitorNum": 1,
+                        "time": "57'",
+                        "outcome": {"id": 2, "name": "Atajado"},
+                    },
+                    {
+                        "playerId": 10,
+                        "time": "Penalty 1",
+                        "status": 11,
+                        "outcome": {"id": 0, "name": "Gol"},
+                    },
+                ]
+            },
+            "homeCompetitor": {
+                "id": 1,
+                "name": "Home",
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 10,
+                            "name": "Shooter",
+                            "stats": [
+                                {"type": 3, "name": "Total Shots", "value": "3"},
+                                {"type": 4, "name": "Shots On Target", "value": "1"},
+                            ],
+                        },
+                        {
+                            "id": 20,
+                            "name": "Assist Player",
+                            "stats": [{"type": 26, "name": "Assists", "value": "2"}],
+                        },
+                        {
+                            "id": 40,
+                            "name": "Scorer",
+                            "stats": [],
+                        },
+                    ]
+                },
+            },
+            "awayCompetitor": {
+                "id": 2,
+                "name": "Away",
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 30,
+                            "name": "Keeper",
+                            "position": {"id": 1, "name": "Portero"},
+                            "statusText": "Starting",
+                            "stats": [
+                                {"type": 23, "name": "Goalkeeper Saves", "value": "1"},
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+        play_by_play = {
+            "Messages": [
+                {
+                    "TypeName": "goal",
+                    "Timeline": "43",
+                    "Comment": "Goal! Assisted by Assist Player.",
+                },
+                {
+                    "TypeName": "goal",
+                    "Timeline": "61",
+                    "Comment": "Goal! Assist Player picks out Scorer.",
+                },
+                {
+                    "TypeName": "attempt saved",
+                    "Timeline": "55",
+                    "Comment": "Attempt saved by Keeper (Away).",
+                },
+                {
+                    "TypeName": "penalty saved",
+                    "Timeline": "60",
+                    "Period": "2",
+                    "Comment": "Penalty saved by Keeper (Away).",
+                },
+                {
+                    "TypeName": "penalty saved",
+                    "Timeline": "1",
+                    "Period": "5",
+                    "Comment": "Penalty saved by Keeper (Away).",
+                },
+            ]
+        }
+
+        players = _extract_players_shots({}, game, play_by_play)
+        players_by_name = {player["jugador"]: player for player in players}
+
+        self.assertEqual(
+            players_by_name["Shooter"]["minutos_remates_totales"],
+            ["12'", "18'", "20'", "57'"],
+        )
+        self.assertEqual(
+            players_by_name["Shooter"]["minutos_remates_al_arco"],
+            ["18'", "57'"],
+        )
+        self.assertEqual(
+            players_by_name["Assist Player"]["minutos_asistencias"],
+            ["43'", "61'"],
+        )
+        self.assertEqual(
+            players_by_name["Keeper"]["minutos_atajadas"],
+            ["55'", "57'", "60'"],
+        )
+
     def test_extracts_penalty_goal_from_nested_365scores_event(self):
         game = {
             "events": [
@@ -137,6 +348,7 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         own_goal_event = {
             "id": 25,
             "playerId": 10,
+            "gameTimeDisplay": "37'",
             "eventType": {
                 "id": 1,
                 "name": "Gol",
@@ -163,6 +375,7 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         self.assertEqual(len(players), 1)
         self.assertEqual(players[0]["goles"], 0)
         self.assertEqual(players[0]["autogoles"], 1)
+        self.assertEqual(players[0]["minutos_autogoles"], ["37'"])
 
     def test_classifies_goal_against_subtype_as_own_goal(self):
         game = {

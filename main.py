@@ -1,10 +1,12 @@
 from fastapi import FastAPI, HTTPException, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 import json
+import re
+import unicodedata
 from typing import Any, Optional, Dict, Iterator, List
 from datetime import datetime, timedelta
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 app = FastAPI(title="Stats Scraper API")
@@ -77,9 +79,29 @@ ETIQUETAS_ATAJADAS = {
     "gk saves",
 }
 
-def _fetch_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
-    query = urlencode(params)
-    request = Request(f"{url}?{query}", headers=DEFAULT_HEADERS)
+def _fetch_json_url(url: str, expected_host: Optional[str] = None) -> dict[str, Any]:
+    if expected_host is not None:
+        parsed_url = urlparse(url)
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.hostname != expected_host
+            or parsed_url.path != "/api/playbyplay/getcomments"
+            or parsed_url.port not in (None, 443)
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail="Scores devolvió una URL de play-by-play no válida.",
+            )
+        query_params = parse_qsl(parsed_url.query, keep_blank_values=True)
+        query_params = [
+            (key, "1" if key == "lang" else value)
+            for key, value in query_params
+        ]
+        if not any(key == "lang" for key, _ in query_params):
+            query_params.append(("lang", "1"))
+        url = urlunparse(parsed_url._replace(query=urlencode(query_params)))
+
+    request = Request(url, headers=DEFAULT_HEADERS)
     try:
         with urlopen(request, timeout=15) as response:
             return json.loads(response.read().decode("utf-8"))
@@ -93,6 +115,10 @@ def _fetch_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
             status_code=502,
             detail=f"No se pudo obtener un JSON válido desde Scores: {error}",
         ) from error
+
+def _fetch_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
+    query = urlencode(params)
+    return _fetch_json_url(f"{url}?{query}")
 
 def _parse_int(value: Any, default: int = 0) -> int:
     try:
@@ -235,12 +261,404 @@ def _event_player_id(ev: Dict[str, Any]) -> Any:
 def _parse_goal_count(value: Any) -> int:
     return _parse_int(str(value).split("(", 1)[0], 0)
 
+def _is_penalty_shootout_event(game: Dict[str, Any], ev: Dict[str, Any]) -> bool:
+    stage_id = ev.get("stageId", ev.get("status"))
+    stage_name = ""
+    stages = game.get("stages")
+    if isinstance(stages, list):
+        stage_name = next(
+            (
+                str(stage.get("name") or "").lower()
+                for stage in stages
+                if isinstance(stage, dict) and str(stage.get("id")) == str(stage_id)
+            ),
+            "",
+        )
+    if not stage_name:
+        stage_name = str(ev.get("stageName") or "").lower()
+    return "penal" in stage_name
+
+def _event_minute(ev: Dict[str, Any]) -> Optional[str]:
+    display = ev.get("gameTimeDisplay", ev.get("time"))
+    game_time = ev.get("gameTime")
+    added_time = _parse_int(ev.get("addedTime"), 0)
+
+    if display is not None and str(display).strip():
+        display_text = str(display).strip()
+        if added_time <= 0 or "+" in display_text or game_time is None:
+            return display_text
+    elif game_time is None:
+        return None
+
+    try:
+        numeric_time = float(game_time)
+    except (TypeError, ValueError):
+        return str(display).strip() if display is not None and str(display).strip() else None
+
+    minute = str(int(numeric_time)) if numeric_time.is_integer() else str(numeric_time)
+    if added_time > 0:
+        minute += f"+{added_time}"
+    return f"{minute}'"
+
+def _normalize_player_name(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", name.casefold())
+    normalized = "".join(
+        char for char in normalized if not unicodedata.combining(char)
+    )
+    return " ".join(re.sub(r"[^\w\s]", " ", normalized).split())
+
+def _player_ids_by_name(game: Dict[str, Any]) -> Dict[str, str]:
+    names_by_id = _build_entity_name_map(game)
+    ids_by_name: Dict[str, str] = {}
+    ambiguous_names: set[str] = set()
+
+    def _add_name(name: str, player_id: str) -> None:
+        normalized_name = _normalize_player_name(name)
+        if normalized_name in ambiguous_names:
+            return
+        existing_id = ids_by_name.get(normalized_name)
+        if existing_id is not None and existing_id != player_id:
+            ids_by_name.pop(normalized_name)
+            ambiguous_names.add(normalized_name)
+        else:
+            ids_by_name[normalized_name] = player_id
+
+    for player_id, name in names_by_id.items():
+        _add_name(name, player_id)
+
+    members = game.get("members")
+    if isinstance(members, list):
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            player_id = member.get("id") or member.get("playerId")
+            if player_id is None:
+                continue
+            for key in ("name", "shortName", "fullName", "playerName"):
+                name = member.get(key)
+                if isinstance(name, str) and name.strip():
+                    _add_name(name, str(player_id))
+
+    return ids_by_name
+
+def _play_by_play_minute(message: Dict[str, Any]) -> Optional[str]:
+    timeline = str(message.get("Timeline") or "").strip()
+    if not timeline or "penalty" in timeline.casefold():
+        return None
+    return timeline if timeline.endswith("'") else f"{timeline}'"
+
+def _minute_sort_key(minute: str) -> int:
+    match = re.match(r"^\s*(\d+)(?:\s*\+\s*(\d+))?", minute)
+    if not match:
+        return -1
+    return int(match.group(1)) * 100 + _parse_int(match.group(2), 0)
+
+def _assist_stat_counts_by_player(game: Dict[str, Any]) -> Dict[str, int]:
+    stat_names = {
+        _parse_int(stat_type.get("id"), -1): str(stat_type.get("name") or "").lower()
+        for stat_type in game.get("statTypes", [])
+        if isinstance(stat_type, dict) and stat_type.get("id") is not None
+    }
+    counts: Dict[str, int] = {}
+
+    for side in ("homeCompetitor", "awayCompetitor"):
+        competitor = game.get(side)
+        if not isinstance(competitor, dict):
+            continue
+        lineups = competitor.get("lineups")
+        if not isinstance(lineups, dict):
+            continue
+        members = lineups.get("members")
+        if not isinstance(members, list):
+            continue
+
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            player = member.get("player") if isinstance(member.get("player"), dict) else member
+            player_id = (
+                player.get("id")
+                or member.get("playerId")
+                or member.get("competitorId")
+                or member.get("id")
+            )
+            if player_id is None:
+                continue
+            stats = member.get("stats")
+            if not isinstance(stats, list):
+                stats = member.get("statistics", [])
+
+            for item in stats:
+                if not isinstance(item, dict):
+                    continue
+                stat_id = _parse_int(item.get("type", item.get("id")), -1)
+                label = stat_names.get(stat_id, str(item.get("name") or "").lower())
+                if _es_estadistica_asistencia(label):
+                    count = _parse_int(item.get("value"), 0)
+                    if count > 0:
+                        key = str(player_id)
+                        counts[key] = max(counts.get(key, 0), count)
+
+    return counts
+
+def _get_shot_minutes_by_player(
+    game: Dict[str, Any],
+    on_target: bool = False,
+) -> Dict[str, List[str]]:
+    chart_events = game.get("chartEvents")
+    events = chart_events.get("events") if isinstance(chart_events, dict) else None
+    if not isinstance(events, list):
+        return {}
+
+    minutes_by_player: Dict[str, List[str]] = {}
+    on_target_outcomes = {"goal", "saved"}
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        outcome = ev.get("outcome")
+        outcome_name = str(outcome.get("name") or "").casefold() if isinstance(outcome, dict) else ""
+        outcome_id = _parse_int(outcome.get("id"), -1) if isinstance(outcome, dict) else -1
+        if not outcome_name and outcome_id < 0:
+            continue
+        if on_target and outcome_id not in {0, 2} and outcome_name not in {
+            "goal",
+            "saved",
+            "gol",
+            "atajados",
+            "atajado",
+        }:
+            continue
+        if "penalty" in str(ev.get("time") or "").casefold() or _is_penalty_shootout_event(game, ev):
+            continue
+
+        player_id = ev.get("playerId")
+        minute = _event_minute(ev)
+        if player_id is not None and minute is not None:
+            minutes_by_player.setdefault(str(player_id), []).append(minute)
+
+    return minutes_by_player
+
+def _get_assist_minutes_by_player(
+    game: Dict[str, Any],
+    play_by_play: Optional[Dict[str, Any]],
+) -> Dict[str, List[str]]:
+    minutes_by_player: Dict[str, List[str]] = {}
+    direct_minute_counts: Dict[tuple[str, str], int] = {}
+    assist_counts_remaining = _assist_stat_counts_by_player(game)
+    scorers_by_minute: Dict[str, set[str]] = {}
+
+    for ev in _iter_unique_game_events(game):
+        if (
+            not _is_goal_event(ev)
+            or _is_penalty_shootout_event(game, ev)
+            or _is_own_goal_event(ev)
+        ):
+            continue
+        goal_minute = _event_minute(ev)
+        scorer_id = _event_player_id(ev)
+        if goal_minute is not None and scorer_id is not None:
+            scorers_by_minute.setdefault(goal_minute, set()).add(str(scorer_id))
+
+        assist_obj = ev.get("assistPlayer") if isinstance(ev.get("assistPlayer"), dict) else {}
+        player_id = (
+            ev.get("assisterId")
+            or ev.get("assistPlayerId")
+            or ev.get("assistId")
+            or assist_obj.get("id")
+        )
+        minute = _event_minute(ev)
+        if player_id is not None and minute is not None:
+            player_id = str(player_id)
+            minutes_by_player.setdefault(player_id, []).append(minute)
+            key = (player_id, minute)
+            direct_minute_counts[key] = direct_minute_counts.get(key, 0) + 1
+            if assist_counts_remaining.get(player_id, 0) > 0:
+                assist_counts_remaining[player_id] -= 1
+
+    messages = play_by_play.get("Messages") if isinstance(play_by_play, dict) else None
+    if not isinstance(messages, list):
+        return minutes_by_player
+
+    ids_by_name = _player_ids_by_name(game)
+    for message in messages:
+        if not isinstance(message, dict) or str(message.get("TypeName") or "").casefold() != "goal":
+            continue
+        comment = str(message.get("Comment") or "")
+        match = re.search(r"\bAssisted by\s+(.+?)(?:\s+with\b|[.;]|$)", comment, re.IGNORECASE)
+        minute = _play_by_play_minute(message)
+        if minute is None:
+            continue
+        if match:
+            player_id = ids_by_name.get(_normalize_player_name(match.group(1).strip()))
+            if player_id is None:
+                continue
+            key = (player_id, minute)
+            if direct_minute_counts.get(key, 0) > 0:
+                direct_minute_counts[key] -= 1
+                continue
+            minutes_by_player.setdefault(player_id, []).append(minute)
+            if assist_counts_remaining.get(player_id, 0) > 0:
+                assist_counts_remaining[player_id] -= 1
+            continue
+
+        normalized_comment = f" {_normalize_player_name(comment)} "
+        excluded_scorers = scorers_by_minute.get(minute, set())
+        possible_assisters = {
+            player_id
+            for name, player_id in ids_by_name.items()
+            if len(name) >= 4
+            and f" {name} " in normalized_comment
+            and player_id not in excluded_scorers
+            and assist_counts_remaining.get(player_id, 0) > 0
+        }
+        if len(possible_assisters) == 1:
+            player_id = possible_assisters.pop()
+            minutes_by_player.setdefault(player_id, []).append(minute)
+            assist_counts_remaining[player_id] -= 1
+
+    return minutes_by_player
+
+def _get_save_minutes_by_player(
+    game: Dict[str, Any],
+    play_by_play: Optional[Dict[str, Any]],
+) -> Dict[str, List[str]]:
+    messages = play_by_play.get("Messages") if isinstance(play_by_play, dict) else None
+    minutes_by_player: Dict[str, List[str]] = {}
+    if isinstance(messages, list):
+        ids_by_name = _player_ids_by_name(game)
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            event_type = str(message.get("TypeName") or "").casefold()
+            if event_type not in {"attempt saved", "penalty saved"}:
+                continue
+            if str(message.get("Period") or "") == "5":
+                continue
+            comment = str(message.get("Comment") or "")
+            match = re.search(r"\bsaved\b.*?\bby\s+(.+?)\s*\(", comment, re.IGNORECASE)
+            minute = _play_by_play_minute(message)
+            if not match or minute is None:
+                continue
+            player_id = ids_by_name.get(_normalize_player_name(match.group(1).strip()))
+            if player_id is not None:
+                minutes_by_player.setdefault(player_id, []).append(minute)
+
+    feed_minute_counts: Dict[tuple[str, str], int] = {}
+    for player_id, minutes in minutes_by_player.items():
+        for minute in minutes:
+            key = (player_id, minute)
+            feed_minute_counts[key] = feed_minute_counts.get(key, 0) + 1
+
+    chart_events = game.get("chartEvents")
+    events = chart_events.get("events") if isinstance(chart_events, dict) else None
+    home = game.get("homeCompetitor")
+    away = game.get("awayCompetitor")
+    if not isinstance(events, list) or not isinstance(home, dict) or not isinstance(away, dict):
+        return minutes_by_player
+
+    team_by_number = {
+        "1": str(home.get("id")),
+        "2": str(away.get("id")),
+    }
+    goalkeepers_by_team: Dict[str, List[str]] = {}
+    for side in (home, away):
+        team_id = str(side.get("id"))
+        lineups = side.get("lineups")
+        members = lineups.get("members") if isinstance(lineups, dict) else None
+        if not isinstance(members, list):
+            continue
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            position = member.get("position")
+            position = position if isinstance(position, dict) else {}
+            position_name = " ".join(
+                str(position.get(key) or "").lower()
+                for key in ("name", "shortName")
+            )
+            if _parse_int(position.get("id"), -1) != 1 and not any(
+                word in position_name for word in ("goalkeeper", "portero", "keeper")
+            ):
+                continue
+            stats = member.get("stats")
+            if not isinstance(stats, list):
+                stats = member.get("statistics", [])
+            minutes_played = 0
+            for stat in stats:
+                if not isinstance(stat, dict):
+                    continue
+                if _parse_int(stat.get("type", stat.get("id")), -1) == 30 or str(
+                    stat.get("name") or ""
+                ).casefold() in {"minutes", "minutos"}:
+                    minute_match = re.match(r"\s*(\d+)", str(stat.get("value") or ""))
+                    if minute_match:
+                        minutes_played = _parse_int(minute_match.group(1), 0)
+                    break
+            status = str(member.get("statusText") or "").casefold()
+            if minutes_played <= 0 and status not in {"starting", "started"}:
+                continue
+
+            player = member.get("player") if isinstance(member.get("player"), dict) else member
+            player_id = (
+                player.get("id")
+                or member.get("playerId")
+                or member.get("competitorId")
+                or member.get("id")
+            )
+            if player_id is not None:
+                goalkeepers_by_team.setdefault(team_id, []).append(str(player_id))
+
+    for event in events:
+        if not isinstance(event, dict) or _is_penalty_shootout_event(game, event):
+            continue
+        outcome = event.get("outcome")
+        if not isinstance(outcome, dict) or _parse_int(outcome.get("id"), -1) != 2:
+            continue
+        shooter_team = team_by_number.get(str(event.get("competitorNum")))
+        if shooter_team is None:
+            continue
+        defending_team = str(away.get("id")) if shooter_team == str(home.get("id")) else str(home.get("id"))
+        goalkeepers = goalkeepers_by_team.get(defending_team, [])
+        minute = _event_minute(event)
+        if len(goalkeepers) != 1 or minute is None:
+            continue
+
+        goalkeeper_id = goalkeepers[0]
+        key = (goalkeeper_id, minute)
+        if feed_minute_counts.get(key, 0) > 0:
+            feed_minute_counts[key] -= 1
+            continue
+        minutes_by_player.setdefault(goalkeeper_id, []).append(minute)
+
+    return minutes_by_player
+
+def _get_goal_minutes_by_player(
+    game: Dict[str, Any],
+    own_goals: bool = False,
+) -> Dict[str, List[str]]:
+    minutes_by_player: Dict[str, List[str]] = {}
+
+    for ev in _iter_unique_game_events(game):
+        if _is_penalty_shootout_event(game, ev):
+            continue
+        if _is_own_goal_event(ev) != own_goals:
+            continue
+        if not own_goals and not _is_goal_event(ev):
+            continue
+
+        pid = _event_player_id(ev)
+        minute = _event_minute(ev)
+        if pid is not None and minute is not None:
+            minutes_by_player.setdefault(str(pid), []).append(minute)
+
+    return minutes_by_player
+
 def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
     """Cuenta goles por ID de jugador revisando las listas de eventos del partido."""
     goles_por_jugador: Dict[str, int] = {}
 
     for ev in _iter_unique_game_events(game):
-        if not _is_goal_event(ev):
+        if not _is_goal_event(ev) or _is_penalty_shootout_event(game, ev):
             continue
         pid = _event_player_id(ev)
         if pid is not None:
@@ -253,7 +671,7 @@ def _count_own_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
     autogoles_por_jugador: Dict[str, int] = {}
 
     for ev in _iter_unique_game_events(game):
-        if not _is_own_goal_event(ev):
+        if not _is_own_goal_event(ev) or _is_penalty_shootout_event(game, ev):
             continue
         pid = _event_player_id(ev)
         if pid is not None:
@@ -319,11 +737,21 @@ def _es_estadistica_atajadas(label: str) -> bool:
         return True
     return any(k in limpia for k in ("atajad", "salvada", "saves", "goalkeeper save"))
 
-def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _extract_players_shots(
+    payload: Dict[str, Any],
+    game: Dict[str, Any],
+    play_by_play: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
     entity_names = _build_entity_name_map(payload, game)
     goles_por_evento = _count_goals_by_player(game)
     autogoles_por_evento = _count_own_goals_by_player(game)
     asistencias_por_evento = _count_assists_by_player(game)
+    minutos_goles_por_evento = _get_goal_minutes_by_player(game)
+    minutos_autogoles_por_evento = _get_goal_minutes_by_player(game, own_goals=True)
+    minutos_remates_por_evento = _get_shot_minutes_by_player(game)
+    minutos_remates_al_arco_por_evento = _get_shot_minutes_by_player(game, on_target=True)
+    minutos_asistencias_por_evento = _get_assist_minutes_by_player(game, play_by_play)
+    minutos_atajadas_por_evento = _get_save_minutes_by_player(game, play_by_play)
 
     stat_map: Dict[int, str] = {}
     for stat_type in game.get("statTypes", []):
@@ -372,6 +800,45 @@ def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> Lis
             goles = goles_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
             autogoles = autogoles_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
             asistencias = asistencias_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
+            minutos_goles = (
+                minutos_goles_por_evento.get(str(jugador_id), [])
+                if jugador_id is not None
+                else []
+            )
+            minutos_autogoles = (
+                minutos_autogoles_por_evento.get(str(jugador_id), [])
+                if jugador_id is not None
+                else []
+            )
+            minutos_remates = (
+                minutos_remates_por_evento.get(str(jugador_id), [])
+                if jugador_id is not None
+                else []
+            )
+            minutos_remates_al_arco = (
+                minutos_remates_al_arco_por_evento.get(str(jugador_id), [])
+                if jugador_id is not None
+                else []
+            )
+            minutos_asistencias = (
+                minutos_asistencias_por_evento.get(str(jugador_id), [])
+                if jugador_id is not None
+                else []
+            )
+            minutos_atajadas = (
+                minutos_atajadas_por_evento.get(str(jugador_id), [])
+                if jugador_id is not None
+                else []
+            )
+            for minute_list in (
+                minutos_goles,
+                minutos_autogoles,
+                minutos_remates,
+                minutos_remates_al_arco,
+                minutos_asistencias,
+                minutos_atajadas,
+            ):
+                minute_list.sort(key=_minute_sort_key)
 
             raw_stats = member.get("stats")
             if not isinstance(raw_stats, list):
@@ -410,17 +877,36 @@ def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> Lis
                     else:
                         asistencias = asistencias_stat
 
-            if remates_al_arco > 0 or remates_totales > 0 or goles > 0 or asistencias > 0 or atajadas > 0 or autogoles > 0:
+            if (
+                remates_al_arco > 0
+                or remates_totales > 0
+                or goles > 0
+                or asistencias > 0
+                or atajadas > 0
+                or autogoles > 0
+                or minutos_remates
+                or minutos_remates_al_arco
+                or minutos_goles
+                or minutos_asistencias
+                or minutos_atajadas
+                or minutos_autogoles
+            ):
                 jugadores.append({
                     "jugador": jugador_nombre,
                     "equipo": equipo,
                     "condicion": condicion,
                     "remates_totales": remates_totales,
+                    "minutos_remates_totales": minutos_remates,
                     "remates_al_arco": remates_al_arco,
+                    "minutos_remates_al_arco": minutos_remates_al_arco,
                     "goles": goles,
+                    "minutos_goles": minutos_goles,
                     "asistencias": asistencias,
+                    "minutos_asistencias": minutos_asistencias,
                     "atajadas": atajadas,
-                    "autogoles": autogoles
+                    "minutos_atajadas": minutos_atajadas,
+                    "autogoles": autogoles,
+                    "minutos_autogoles": minutos_autogoles
                 })
 
     return jugadores
@@ -544,7 +1030,16 @@ def get_player_shots(game_id: str = Query(..., description="ID del partido en 36
         games_list = payload.get("games")
         game = games_list[0] if isinstance(games_list, list) and games_list else {}
 
-    jugadores = _extract_players_shots(payload, game)
+    play_by_play = None
+    play_by_play_data = game.get("playByPlay")
+    feed_url = play_by_play_data.get("feedURL") if isinstance(play_by_play_data, dict) else None
+    if isinstance(feed_url, str) and feed_url.strip():
+        play_by_play = _fetch_json_url(
+            feed_url,
+            expected_host="pbpgenerator.365scores.com",
+        )
+
+    jugadores = _extract_players_shots(payload, game, play_by_play)
 
     return {
         "total_jugadores": len(jugadores),
