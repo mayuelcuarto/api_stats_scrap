@@ -120,6 +120,38 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         self.assertEqual(players[0]["goles"], 0)
         self.assertEqual(players[0]["autogoles"], 1)
 
+    def test_classifies_goal_against_subtype_as_own_goal(self):
+        game = {
+            "events": [
+                {
+                    "playerId": 10,
+                    "eventType": {
+                        "id": 1,
+                        "name": "Gol",
+                        "subTypeId": 2,
+                        "subTypeName": "Gol en contra",
+                    },
+                }
+            ],
+            "homeCompetitor": {"id": 30, "name": "Home", "lineups": {"members": []}},
+            "awayCompetitor": {
+                "id": 20,
+                "name": "Away",
+                "lineups": {
+                    "members": [
+                        {"id": 10, "name": "Jeremy Frimpong", "stats": []},
+                    ]
+                },
+            },
+        }
+
+        players = _extract_players_shots({}, game)
+
+        self.assertEqual(len(players), 1)
+        self.assertEqual(players[0]["jugador"], "Jeremy Frimpong")
+        self.assertEqual(players[0]["goles"], 0)
+        self.assertEqual(players[0]["autogoles"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -154,8 +154,18 @@ def _event_text(ev: Dict[str, Any]) -> str:
     )
 
 def _is_own_goal_event(ev: Dict[str, Any]) -> bool:
-    texto = _event_text(ev)
-    return "auto" in texto or "own goal" in texto
+    texto = _event_text(ev).replace("-", " ")
+    return any(
+        phrase in texto
+        for phrase in (
+            "autogol",
+            "auto gol",
+            "own goal",
+            "gol en contra",
+            "goal against",
+            "gol en propia puerta",
+        )
+    )
 
 def _is_goal_event(ev: Dict[str, Any]) -> bool:
     texto = _event_text(ev)
