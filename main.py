@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 import json
-from typing import Any, Optional, Dict, List
+from typing import Any, Optional, Dict, Iterator, List
 from datetime import datetime, timedelta
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -136,10 +136,10 @@ def _build_entity_name_map(*containers: Any) -> dict[str, str]:
 
     return name_map
 
-def _is_goal_event(ev: Dict[str, Any]) -> bool:
+def _event_text(ev: Dict[str, Any]) -> str:
     event_type = ev.get("eventType")
     event_type_obj = event_type if isinstance(event_type, dict) else {}
-    texto = " ".join(
+    return " ".join(
         str(value or "").lower()
         for value in (
             ev.get("name"),
@@ -152,26 +152,28 @@ def _is_goal_event(ev: Dict[str, Any]) -> bool:
             event_type_obj.get("subTypeName"),
         )
     )
+
+def _is_own_goal_event(ev: Dict[str, Any]) -> bool:
+    texto = _event_text(ev)
+    return "auto" in texto or "own goal" in texto
+
+def _is_goal_event(ev: Dict[str, Any]) -> bool:
+    texto = _event_text(ev)
     raw_type = ev.get("type")
+    event_type = ev.get("eventType")
+    event_type_obj = event_type if isinstance(event_type, dict) else {}
     if raw_type is None:
         raw_type = event_type_obj.get("id", event_type)
     ev_type = _parse_int(raw_type, -1)
 
-    es_autogol = "auto" in texto or "own goal" in texto
     tipos_de_gol = {1} if event_type_obj else {1, 2}
-    return (not es_autogol) and (
+    return (not _is_own_goal_event(ev)) and (
         any(word in texto for word in ("gol", "goal", "penalti", "penalty"))
         or ev_type in tipos_de_gol
     )
 
-def _parse_goal_count(value: Any) -> int:
-    return _parse_int(str(value).split("(", 1)[0], 0)
-
-def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
-    """Cuenta goles por ID de jugador revisando las listas de eventos del partido."""
-    goles_por_jugador: Dict[str, int] = {}
+def _iter_unique_game_events(game: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
     eventos_vistos: set[tuple[str, str]] = set()
-
     for key in ("events", "incidents", "goalEvents", "goals"):
         raw_events = game.get(key)
         if not isinstance(raw_events, list):
@@ -180,7 +182,6 @@ def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
         for ev in raw_events:
             if not isinstance(ev, dict):
                 continue
-
             event_id = next(
                 (ev[k] for k in ("id", "eventId", "incidentId") if ev.get(k) is not None),
                 None,
@@ -193,22 +194,46 @@ def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
             if event_key in eventos_vistos:
                 continue
             eventos_vistos.add(event_key)
+            yield ev
 
-            if not _is_goal_event(ev):
-                continue
+def _event_player_id(ev: Dict[str, Any]) -> Any:
+    player_obj = ev.get("player") if isinstance(ev.get("player"), dict) else {}
+    return (
+        ev.get("playerId")
+        or ev.get("scorerId")
+        or player_obj.get("id")
+        or ev.get("competitorId")
+    )
 
-            player_obj = ev.get("player") if isinstance(ev.get("player"), dict) else {}
-            pid = (
-                ev.get("playerId")
-                or ev.get("scorerId")
-                or player_obj.get("id")
-                or ev.get("competitorId")
-            )
-            if pid is not None:
-                pid_str = str(pid)
-                goles_por_jugador[pid_str] = goles_por_jugador.get(pid_str, 0) + 1
+def _parse_goal_count(value: Any) -> int:
+    return _parse_int(str(value).split("(", 1)[0], 0)
+
+def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
+    """Cuenta goles por ID de jugador revisando las listas de eventos del partido."""
+    goles_por_jugador: Dict[str, int] = {}
+
+    for ev in _iter_unique_game_events(game):
+        if not _is_goal_event(ev):
+            continue
+        pid = _event_player_id(ev)
+        if pid is not None:
+            pid_str = str(pid)
+            goles_por_jugador[pid_str] = goles_por_jugador.get(pid_str, 0) + 1
 
     return goles_por_jugador
+
+def _count_own_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
+    autogoles_por_jugador: Dict[str, int] = {}
+
+    for ev in _iter_unique_game_events(game):
+        if not _is_own_goal_event(ev):
+            continue
+        pid = _event_player_id(ev)
+        if pid is not None:
+            pid_str = str(pid)
+            autogoles_por_jugador[pid_str] = autogoles_por_jugador.get(pid_str, 0) + 1
+
+    return autogoles_por_jugador
 
 def _es_estadistica_gol_anotado(label: str) -> bool:
     limpia = " ".join(label.strip().lower().split())
@@ -270,6 +295,7 @@ def _es_estadistica_atajadas(label: str) -> bool:
 def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> List[Dict[str, Any]]:
     entity_names = _build_entity_name_map(payload, game)
     goles_por_evento = _count_goals_by_player(game)
+    autogoles_por_evento = _count_own_goals_by_player(game)
     asistencias_por_evento = _count_assists_by_player(game)
 
     stat_map: Dict[int, str] = {}
@@ -317,6 +343,7 @@ def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> Lis
             atajadas = 0
             # Parte del conteo de eventos si existe; si no, arranca en 0
             goles = goles_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
+            autogoles = autogoles_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
             asistencias = asistencias_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
 
             raw_stats = member.get("stats")
@@ -356,7 +383,7 @@ def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> Lis
                     else:
                         asistencias = asistencias_stat
 
-            if remates_al_arco > 0 or remates_totales > 0 or goles > 0 or asistencias > 0 or atajadas > 0:
+            if remates_al_arco > 0 or remates_totales > 0 or goles > 0 or asistencias > 0 or atajadas > 0 or autogoles > 0:
                 jugadores.append({
                     "jugador": jugador_nombre,
                     "equipo": equipo,
@@ -365,7 +392,8 @@ def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> Lis
                     "remates_al_arco": remates_al_arco,
                     "goles": goles,
                     "asistencias": asistencias,
-                    "atajadas": atajadas
+                    "atajadas": atajadas,
+                    "autogoles": autogoles
                 })
 
     return jugadores

@@ -89,6 +89,37 @@ class CountGoalsByPlayerTests(unittest.TestCase):
 
         self.assertEqual(_count_goals_by_player(game), {})
 
+    def test_extracts_own_goal_in_separate_field_without_double_counting(self):
+        own_goal_event = {
+            "id": 25,
+            "playerId": 10,
+            "eventType": {
+                "id": 1,
+                "name": "Gol",
+                "subTypeName": "Autogol",
+            },
+        }
+        game = {
+            "events": [own_goal_event],
+            "incidents": [own_goal_event],
+            "homeCompetitor": {"id": 30, "name": "Home", "lineups": {"members": []}},
+            "awayCompetitor": {
+                "id": 20,
+                "name": "Away",
+                "lineups": {
+                    "members": [
+                        {"id": 10, "name": "Scorer", "stats": []},
+                    ]
+                },
+            },
+        }
+
+        players = _extract_players_shots({}, game)
+
+        self.assertEqual(len(players), 1)
+        self.assertEqual(players[0]["goles"], 0)
+        self.assertEqual(players[0]["autogoles"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
