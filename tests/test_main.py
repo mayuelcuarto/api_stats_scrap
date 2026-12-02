@@ -273,6 +273,51 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         )
         self.assertEqual(players_by_name["Keeper"]["atajadas"], 3)
 
+    def test_fills_missing_shot_on_target_minutes_from_shot_chart(self):
+        game = {
+            "chartEvents": {
+                "events": [
+                    {"playerId": 10, "time": "8'", "xg": "0.12", "outcome": {"id": 3, "name": "Poste"}},
+                    {"playerId": 10, "time": "9'", "xg": "0.04", "outcome": {"id": 2, "name": "Atajado"}},
+                    {"playerId": 10, "time": "69'", "xg": "0.20", "outcome": {"id": 4, "name": "Bloqueado"}},
+                    {"playerId": 10, "time": "77'", "xg": "0.09", "outcome": {"id": 1, "name": "Fallado"}},
+                    {"playerId": 20, "time": "85'", "xg": "0.03", "outcome": {"id": 4, "name": "Bloqueado"}},
+                    {"playerId": 20, "time": "90'", "xg": "0.24", "outcome": {"id": 4, "name": "Bloqueado"}},
+                    {"playerId": 30, "time": "8'", "xg": "0.31", "outcome": {"id": 4, "name": "Bloqueado"}},
+                ]
+            },
+            "homeCompetitor": {
+                "name": "Home",
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 10,
+                            "name": "Harry Maguire",
+                            "stats": [{"type": 4, "name": "Remates al arco", "value": "2"}],
+                        },
+                        {
+                            "id": 20,
+                            "name": "Matheus Cunha",
+                            "stats": [{"type": 4, "name": "Remates al arco", "value": "1"}],
+                        },
+                        {
+                            "id": 30,
+                            "name": "Amad Diallo",
+                            "stats": [{"type": 4, "name": "Remates al arco", "value": "1"}],
+                        },
+                    ]
+                },
+            },
+            "awayCompetitor": {"name": "Away", "lineups": {"members": []}},
+        }
+
+        players = _extract_players_shots({}, game)
+        players_by_name = {player["jugador"]: player for player in players}
+
+        self.assertEqual(players_by_name["Harry Maguire"]["minutos_remates_al_arco"], ["8'", "9'"])
+        self.assertEqual(players_by_name["Matheus Cunha"]["minutos_remates_al_arco"], ["90'"])
+        self.assertEqual(players_by_name["Amad Diallo"]["minutos_remates_al_arco"], ["8'"])
+
     def test_extracts_penalty_goal_from_nested_365scores_event(self):
         game = {
             "events": [

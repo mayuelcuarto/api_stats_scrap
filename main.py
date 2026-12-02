@@ -401,6 +401,18 @@ def _assist_stat_counts_by_player(game: Dict[str, Any]) -> Dict[str, int]:
 
     return counts
 
+def _is_shot_on_target(ev: Dict[str, Any]) -> bool:
+    outcome = ev.get("outcome")
+    outcome_name = str(outcome.get("name") or "").casefold() if isinstance(outcome, dict) else ""
+    outcome_id = _parse_int(outcome.get("id"), -1) if isinstance(outcome, dict) else -1
+    return outcome_id in {0, 2} or outcome_name in {
+        "goal",
+        "saved",
+        "gol",
+        "atajados",
+        "atajado",
+    }
+
 def _get_shot_minutes_by_player(
     game: Dict[str, Any],
     on_target: bool = False,
@@ -420,13 +432,7 @@ def _get_shot_minutes_by_player(
         outcome_id = _parse_int(outcome.get("id"), -1) if isinstance(outcome, dict) else -1
         if not outcome_name and outcome_id < 0:
             continue
-        if on_target and outcome_id not in {0, 2} and outcome_name not in {
-            "goal",
-            "saved",
-            "gol",
-            "atajados",
-            "atajado",
-        }:
+        if on_target and not _is_shot_on_target(ev):
             continue
         if "penalty" in str(ev.get("time") or "").casefold() or _is_penalty_shootout_event(game, ev):
             continue
@@ -437,6 +443,50 @@ def _get_shot_minutes_by_player(
             minutes_by_player.setdefault(str(player_id), []).append(minute)
 
     return minutes_by_player
+
+def _get_additional_shot_minutes(
+    game: Dict[str, Any],
+    player_id: str,
+    count: int,
+) -> List[str]:
+    chart_events = game.get("chartEvents")
+    events = chart_events.get("events") if isinstance(chart_events, dict) else None
+    if not isinstance(events, list) or count <= 0:
+        return []
+
+    candidates: List[tuple[str, bool, float]] = []
+    for ev in events:
+        if not isinstance(ev, dict) or str(ev.get("playerId")) != player_id:
+            continue
+        outcome = ev.get("outcome")
+        if not isinstance(outcome, dict):
+            continue
+        outcome_name = str(outcome.get("name") or "").casefold()
+        outcome_id = _parse_int(outcome.get("id"), -1)
+        if not outcome_name and outcome_id < 0:
+            continue
+        if _is_shot_on_target(ev):
+            continue
+        if "penalty" in str(ev.get("time") or "").casefold() or _is_penalty_shootout_event(game, ev):
+            continue
+
+        minute = _event_minute(ev)
+        if minute is None:
+            continue
+        try:
+            expected_goals = float(ev.get("xg") or 0)
+        except (TypeError, ValueError):
+            expected_goals = 0.0
+        candidates.append((minute, outcome_id == 3, expected_goals))
+
+    candidates.sort(
+        key=lambda candidate: (
+            not candidate[1],
+            -candidate[2],
+            _minute_sort_key(candidate[0]),
+        )
+    )
+    return [minute for minute, _, _ in candidates[:count]]
 
 def _get_assist_minutes_by_player(
     game: Dict[str, Any],
@@ -830,16 +880,6 @@ def _extract_players_shots(
                 if jugador_id is not None
                 else []
             )
-            for minute_list in (
-                minutos_goles,
-                minutos_autogoles,
-                minutos_remates,
-                minutos_remates_al_arco,
-                minutos_asistencias,
-                minutos_atajadas,
-            ):
-                minute_list.sort(key=_minute_sort_key)
-
             raw_stats = member.get("stats")
             if not isinstance(raw_stats, list):
                 raw_stats = member.get("statistics", [])
@@ -876,6 +916,25 @@ def _extract_players_shots(
                         asistencias = asistencias_por_evento[str(jugador_id)]
                     else:
                         asistencias = asistencias_stat
+
+            if jugador_id is not None and remates_al_arco > len(minutos_remates_al_arco):
+                minutos_remates_al_arco.extend(
+                    _get_additional_shot_minutes(
+                        game,
+                        str(jugador_id),
+                        remates_al_arco - len(minutos_remates_al_arco),
+                    )
+                )
+
+            for minute_list in (
+                minutos_goles,
+                minutos_autogoles,
+                minutos_remates,
+                minutos_remates_al_arco,
+                minutos_asistencias,
+                minutos_atajadas,
+            ):
+                minute_list.sort(key=_minute_sort_key)
 
             if minutos_atajadas:
                 atajadas = len(minutos_atajadas)
