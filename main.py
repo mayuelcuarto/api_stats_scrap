@@ -136,9 +136,41 @@ def _build_entity_name_map(*containers: Any) -> dict[str, str]:
 
     return name_map
 
+def _is_goal_event(ev: Dict[str, Any]) -> bool:
+    event_type = ev.get("eventType")
+    event_type_obj = event_type if isinstance(event_type, dict) else {}
+    texto = " ".join(
+        str(value or "").lower()
+        for value in (
+            ev.get("name"),
+            ev.get("typeName"),
+            ev.get("eventTypeName"),
+            ev.get("description"),
+            ev.get("text"),
+            ev.get("subTypeName"),
+            event_type_obj.get("name"),
+            event_type_obj.get("subTypeName"),
+        )
+    )
+    raw_type = ev.get("type")
+    if raw_type is None:
+        raw_type = event_type_obj.get("id", event_type)
+    ev_type = _parse_int(raw_type, -1)
+
+    es_autogol = "auto" in texto or "own goal" in texto
+    tipos_de_gol = {1} if event_type_obj else {1, 2}
+    return (not es_autogol) and (
+        any(word in texto for word in ("gol", "goal", "penalti", "penalty"))
+        or ev_type in tipos_de_gol
+    )
+
+def _parse_goal_count(value: Any) -> int:
+    return _parse_int(str(value).split("(", 1)[0], 0)
+
 def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
     """Cuenta goles por ID de jugador revisando las listas de eventos del partido."""
     goles_por_jugador: Dict[str, int] = {}
+    eventos_vistos: set[tuple[str, str]] = set()
 
     for key in ("events", "incidents", "goalEvents", "goals"):
         raw_events = game.get(key)
@@ -149,20 +181,20 @@ def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
             if not isinstance(ev, dict):
                 continue
 
-            texto = " ".join(
-                str(ev.get(k) or "").lower()
-                for k in ("name", "typeName", "eventTypeName", "description", "text", "subTypeName")
+            event_id = next(
+                (ev[k] for k in ("id", "eventId", "incidentId") if ev.get(k) is not None),
+                None,
             )
-            ev_type = _parse_int(ev.get("type", ev.get("eventType")), -1)
-
-            # Evita contar autogoles como gol a favor del jugador
-            es_autogol = "auto" in texto or "own goal" in texto
-            es_gol = (not es_autogol) and (
-                any(w in texto for w in ("gol", "goal", "penalti", "penalty"))
-                or ev_type in {1, 2}
+            event_key = (
+                ("id", str(event_id))
+                if event_id is not None
+                else ("data", json.dumps(ev, sort_keys=True, ensure_ascii=False))
             )
+            if event_key in eventos_vistos:
+                continue
+            eventos_vistos.add(event_key)
 
-            if not es_gol:
+            if not _is_goal_event(ev):
                 continue
 
             player_obj = ev.get("player") if isinstance(ev.get("player"), dict) else {}
@@ -175,9 +207,6 @@ def _count_goals_by_player(game: Dict[str, Any]) -> Dict[str, int]:
             if pid is not None:
                 pid_str = str(pid)
                 goles_por_jugador[pid_str] = goles_por_jugador.get(pid_str, 0) + 1
-
-        if goles_por_jugador:
-            break
 
     return goles_por_jugador
 
@@ -211,17 +240,7 @@ def _count_assists_by_player(game: Dict[str, Any]) -> Dict[str, int]:
             if not isinstance(ev, dict):
                 continue
 
-            texto = " ".join(
-                str(ev.get(k) or "").lower()
-                for k in ("name", "typeName", "eventTypeName", "description", "text", "subTypeName")
-            )
-            ev_type = _parse_int(ev.get("type", ev.get("eventType")), -1)
-            es_autogol = "auto" in texto or "own goal" in texto
-            es_gol = (not es_autogol) and (
-                any(w in texto for w in ("gol", "goal", "penalti", "penalty"))
-                or ev_type in {1, 2}
-            )
-            if not es_gol:
+            if not _is_goal_event(ev):
                 continue
 
             assist_obj = ev.get("assistPlayer") if isinstance(ev.get("assistPlayer"), dict) else {}
@@ -325,7 +344,7 @@ def _extract_players_shots(payload: Dict[str, Any], game: Dict[str, Any]) -> Lis
                 elif _es_estadistica_atajadas(label):
                     atajadas = _parse_int(raw_val, 0)
                 elif _es_estadistica_gol_anotado(label):
-                    goles_stat = _parse_int(raw_val, 0)
+                    goles_stat = _parse_goal_count(raw_val)
                     if goles_por_evento.get(str(jugador_id), 0) > 0:
                         goles = goles_por_evento[str(jugador_id)]
                     else:
