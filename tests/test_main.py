@@ -273,6 +273,39 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         )
         self.assertEqual(players_by_name["Keeper"]["atajadas"], 3)
 
+    def test_extracts_assist_minute_from_play_by_play_assist_message(self):
+        game = {
+            "homeCompetitor": {
+                "name": "Home",
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 10,
+                            "name": "Quinten Timber",
+                            "stats": [
+                                {"type": 26, "name": "Asistencias", "value": "1"},
+                            ],
+                        }
+                    ]
+                },
+            },
+            "awayCompetitor": {"name": "Away", "lineups": {"members": []}},
+        }
+        play_by_play = {
+            "Messages": [
+                {
+                    "TypeName": "assist",
+                    "Timeline": "90",
+                    "Players": [{"PID": 10, "PlayerName": "Quinten Timber"}],
+                }
+            ]
+        }
+
+        players = _extract_players_shots({}, game, play_by_play)
+
+        self.assertEqual(players[0]["asistencias"], 1)
+        self.assertEqual(players[0]["minutos_asistencias"], ["90'"])
+
     def test_fills_missing_shot_on_target_minutes_from_shot_chart(self):
         game = {
             "chartEvents": {

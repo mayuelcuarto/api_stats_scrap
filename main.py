@@ -531,13 +531,42 @@ def _get_assist_minutes_by_player(
 
     ids_by_name = _player_ids_by_name(game)
     for message in messages:
-        if not isinstance(message, dict) or str(message.get("TypeName") or "").casefold() != "goal":
+        if not isinstance(message, dict):
             continue
-        comment = str(message.get("Comment") or "")
-        match = re.search(r"\bAssisted by\s+(.+?)(?:\s+with\b|[.;]|$)", comment, re.IGNORECASE)
+        message_type = str(message.get("TypeName") or "").casefold()
         minute = _play_by_play_minute(message)
         if minute is None:
             continue
+
+        if message_type == "assist":
+            players = message.get("Players")
+            if not isinstance(players, list):
+                continue
+            for player in players:
+                if not isinstance(player, dict):
+                    continue
+                player_id = (
+                    player.get("PID")
+                    or player.get("playerId")
+                    or player.get("PlayerId")
+                    or player.get("id")
+                )
+                if player_id is None:
+                    continue
+                player_id = str(player_id)
+                key = (player_id, minute)
+                if direct_minute_counts.get(key, 0) > 0:
+                    direct_minute_counts[key] -= 1
+                    continue
+                minutes_by_player.setdefault(player_id, []).append(minute)
+                if assist_counts_remaining.get(player_id, 0) > 0:
+                    assist_counts_remaining[player_id] -= 1
+            continue
+
+        if message_type != "goal":
+            continue
+        comment = str(message.get("Comment") or "")
+        match = re.search(r"\bAssisted by\s+(.+?)(?:\s+with\b|[.;]|$)", comment, re.IGNORECASE)
         if match:
             player_id = ids_by_name.get(_normalize_player_name(match.group(1).strip()))
             if player_id is None:
