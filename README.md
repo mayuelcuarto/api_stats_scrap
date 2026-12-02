@@ -9,7 +9,7 @@ El endpoint `/api/playerShots?game_id=<id>` incluye los minutos de goles (`minut
 
 Si te interesa la documentación la podrás encontrar aquí: https://apistatsscrap.vercel.app/docs
 
-## Entorno de ejecucióm
+## Entorno de ejecución
 
 Si quieres reproducirla en un entorno propio, recomiendo instalar un entorno virtual de python
 ```bash
