@@ -306,6 +306,56 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         self.assertEqual(players[0]["asistencias"], 1)
         self.assertEqual(players[0]["minutos_asistencias"], ["90'"])
 
+    def test_extracts_assist_minutes_from_goal_extra_players(self):
+        game = {
+            "events": [
+                {
+                    "playerId": 100,
+                    "extraPlayers": [10],
+                    "gameTime": 90,
+                    "addedTime": 0,
+                    "gameTimeDisplay": "90'",
+                    "eventType": {"id": 1, "name": "Goal"},
+                },
+                {
+                    "playerId": 101,
+                    "extraPlayers": [20],
+                    "gameTime": 90,
+                    "addedTime": 3,
+                    "gameTimeDisplay": "90'",
+                    "eventType": {"id": 1, "name": "Goal"},
+                },
+            ],
+            "homeCompetitor": {
+                "name": "Home",
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 10,
+                            "name": "Dusan Vlahovic",
+                            "stats": [
+                                {"type": 26, "name": "Assists", "value": "1"},
+                            ],
+                        },
+                        {
+                            "id": 20,
+                            "name": "Victor Maranhao",
+                            "stats": [
+                                {"type": 26, "name": "Assists", "value": "1"},
+                            ],
+                        },
+                    ]
+                },
+            },
+            "awayCompetitor": {"name": "Away", "lineups": {"members": []}},
+        }
+
+        players = _extract_players_shots({}, game)
+        players_by_name = {player["jugador"]: player for player in players}
+
+        self.assertEqual(players_by_name["Dusan Vlahovic"]["minutos_asistencias"], ["90'"])
+        self.assertEqual(players_by_name["Victor Maranhao"]["minutos_asistencias"], ["90+3'"])
+
     def test_fills_missing_shot_on_target_minutes_from_shot_chart(self):
         game = {
             "chartEvents": {

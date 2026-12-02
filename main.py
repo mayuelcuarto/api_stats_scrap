@@ -517,13 +517,21 @@ def _get_assist_minutes_by_player(
             or assist_obj.get("id")
         )
         minute = _event_minute(ev)
-        if player_id is not None and minute is not None:
-            player_id = str(player_id)
-            minutes_by_player.setdefault(player_id, []).append(minute)
-            key = (player_id, minute)
-            direct_minute_counts[key] = direct_minute_counts.get(key, 0) + 1
-            if assist_counts_remaining.get(player_id, 0) > 0:
-                assist_counts_remaining[player_id] -= 1
+        extra_players = ev.get("extraPlayers")
+        assister_ids = [str(player_id)] if player_id is not None else []
+        if isinstance(extra_players, list):
+            assister_ids.extend(
+                str(extra_player_id)
+                for extra_player_id in extra_players
+                if extra_player_id is not None
+            )
+        if minute is not None:
+            for assister_id in dict.fromkeys(assister_ids):
+                minutes_by_player.setdefault(assister_id, []).append(minute)
+                key = (assister_id, minute)
+                direct_minute_counts[key] = direct_minute_counts.get(key, 0) + 1
+                if assist_counts_remaining.get(assister_id, 0) > 0:
+                    assist_counts_remaining[assister_id] -= 1
 
     messages = play_by_play.get("Messages") if isinstance(play_by_play, dict) else None
     if not isinstance(messages, list):
