@@ -647,9 +647,38 @@ def _get_save_minutes_by_player(
         "1": str(home.get("id")),
         "2": str(away.get("id")),
     }
+    goalkeepers_by_team = _get_goalkeepers_by_team(game)
+
+    for event in events:
+        if not isinstance(event, dict) or _is_penalty_shootout_event(game, event):
+            continue
+        outcome = event.get("outcome")
+        if not isinstance(outcome, dict) or _parse_int(outcome.get("id"), -1) != 2:
+            continue
+        shooter_team = team_by_number.get(str(event.get("competitorNum")))
+        if shooter_team is None:
+            continue
+        defending_team = str(away.get("id")) if shooter_team == str(home.get("id")) else str(home.get("id"))
+        goalkeepers = goalkeepers_by_team.get(defending_team, [])
+        minute = _event_minute(event)
+        if len(goalkeepers) != 1 or minute is None:
+            continue
+
+        goalkeeper_id = goalkeepers[0]
+        key = (goalkeeper_id, minute)
+        if feed_minute_counts.get(key, 0) > 0:
+            feed_minute_counts[key] -= 1
+            continue
+        minutes_by_player.setdefault(goalkeeper_id, []).append(minute)
+
+    return minutes_by_player
+
+def _get_goalkeepers_by_team(game: Dict[str, Any]) -> Dict[str, List[str]]:
     goalkeepers_by_team: Dict[str, List[str]] = {}
-    for side in (home, away):
-        team_id = str(side.get("id"))
+    for side_key in ("homeCompetitor", "awayCompetitor"):
+        side = game.get(side_key)
+        if not isinstance(side, dict) or side.get("id") is None:
+            continue
         lineups = side.get("lineups")
         members = lineups.get("members") if isinstance(lineups, dict) else None
         if not isinstance(members, list):
@@ -693,31 +722,71 @@ def _get_save_minutes_by_player(
                 or member.get("id")
             )
             if player_id is not None:
-                goalkeepers_by_team.setdefault(team_id, []).append(str(player_id))
+                goalkeepers_by_team.setdefault(str(side["id"]), []).append(str(player_id))
 
-    for event in events:
-        if not isinstance(event, dict) or _is_penalty_shootout_event(game, event):
+    return goalkeepers_by_team
+
+def _get_team_shots_on_target(competitor: Dict[str, Any]) -> Optional[int]:
+    lineups = competitor.get("lineups")
+    members = lineups.get("members") if isinstance(lineups, dict) else None
+    if not isinstance(members, list):
+        return None
+
+    total = 0
+    found_stat = False
+    for member in members:
+        if not isinstance(member, dict):
             continue
-        outcome = event.get("outcome")
-        if not isinstance(outcome, dict) or _parse_int(outcome.get("id"), -1) != 2:
-            continue
-        shooter_team = team_by_number.get(str(event.get("competitorNum")))
-        if shooter_team is None:
-            continue
-        defending_team = str(away.get("id")) if shooter_team == str(home.get("id")) else str(home.get("id"))
+        stats = member.get("stats")
+        if not isinstance(stats, list):
+            stats = member.get("statistics", [])
+        for stat in stats:
+            if not isinstance(stat, dict):
+                continue
+            label = str(stat.get("name") or "").strip().casefold()
+            if _parse_int(stat.get("type", stat.get("id")), -1) != 4 and label not in {
+                "remates al arco",
+                "shots on target",
+                "on target",
+            }:
+                continue
+            total += max(0, _parse_int(stat.get("value"), 0))
+            found_stat = True
+            break
+
+    return total if found_stat else None
+
+def _get_expected_saves_by_goalkeeper(game: Dict[str, Any]) -> Dict[str, int]:
+    home = game.get("homeCompetitor")
+    away = game.get("awayCompetitor")
+    if not isinstance(home, dict) or not isinstance(away, dict):
+        return {}
+    if any(
+        _is_own_goal_event(event) and not _is_penalty_shootout_event(game, event)
+        for event in _iter_unique_game_events(game)
+    ):
+        return {}
+
+    home_shots_on_target = _get_team_shots_on_target(home)
+    away_shots_on_target = _get_team_shots_on_target(away)
+    goalkeepers_by_team = _get_goalkeepers_by_team(game)
+    expected_by_goalkeeper: Dict[str, int] = {}
+    for defending_team, attacking_team, shots_on_target in (
+        (str(home.get("id")), away, away_shots_on_target),
+        (str(away.get("id")), home, home_shots_on_target),
+    ):
         goalkeepers = goalkeepers_by_team.get(defending_team, [])
-        minute = _event_minute(event)
-        if len(goalkeepers) != 1 or minute is None:
+        if len(goalkeepers) != 1 or shots_on_target is None:
             continue
-
-        goalkeeper_id = goalkeepers[0]
-        key = (goalkeeper_id, minute)
-        if feed_minute_counts.get(key, 0) > 0:
-            feed_minute_counts[key] -= 1
+        try:
+            goals_scored = int(float(attacking_team.get("score")))
+        except (TypeError, ValueError):
             continue
-        minutes_by_player.setdefault(goalkeeper_id, []).append(minute)
+        if goals_scored < 0:
+            continue
+        expected_by_goalkeeper[goalkeepers[0]] = max(0, shots_on_target - goals_scored)
 
-    return minutes_by_player
+    return expected_by_goalkeeper
 
 def _get_goal_minutes_by_player(
     game: Dict[str, Any],
@@ -839,6 +908,7 @@ def _extract_players_shots(
     minutos_remates_al_arco_por_evento = _get_shot_minutes_by_player(game, on_target=True)
     minutos_asistencias_por_evento = _get_assist_minutes_by_player(game, play_by_play)
     minutos_atajadas_por_evento = _get_save_minutes_by_player(game, play_by_play)
+    atajadas_esperadas_por_portero = _get_expected_saves_by_goalkeeper(game)
 
     stat_map: Dict[int, str] = {}
     for stat_type in game.get("statTypes", []):
@@ -883,6 +953,8 @@ def _extract_players_shots(
             remates_totales = 0
             remates_al_arco = 0
             atajadas = 0
+            tiene_estadistica_atajadas = False
+            tenia_atajadas_positivas = False
             # Parte del conteo de eventos si existe; si no, arranca en 0
             goles = goles_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
             autogoles = autogoles_por_evento.get(str(jugador_id), 0) if jugador_id is not None else 0
@@ -941,6 +1013,8 @@ def _extract_players_shots(
                     remates_totales = _parse_int(raw_val, 0)
                 elif _es_estadistica_atajadas(label):
                     atajadas = _parse_int(raw_val, 0)
+                    tiene_estadistica_atajadas = True
+                    tenia_atajadas_positivas = tenia_atajadas_positivas or atajadas > 0
                 elif _es_estadistica_gol_anotado(label):
                     goles_stat = _parse_goal_count(raw_val)
                     if goles_por_evento.get(str(jugador_id), 0) > 0:
@@ -975,6 +1049,10 @@ def _extract_players_shots(
 
             if minutos_atajadas:
                 atajadas = len(minutos_atajadas)
+            elif jugador_id is not None and tiene_estadistica_atajadas:
+                atajadas_esperadas = atajadas_esperadas_por_portero.get(str(jugador_id))
+                if atajadas_esperadas is not None:
+                    atajadas = atajadas_esperadas
 
             if (
                 remates_al_arco > 0
@@ -982,6 +1060,7 @@ def _extract_players_shots(
                 or goles > 0
                 or asistencias > 0
                 or atajadas > 0
+                or tenia_atajadas_positivas
                 or autogoles > 0
                 or minutos_remates
                 or minutos_remates_al_arco

@@ -356,6 +356,57 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         self.assertEqual(players_by_name["Dusan Vlahovic"]["minutos_asistencias"], ["90'"])
         self.assertEqual(players_by_name["Victor Maranhao"]["minutos_asistencias"], ["90+3'"])
 
+    def test_reconciles_save_count_with_opponent_shots_on_target_when_minutes_are_missing(self):
+        game = {
+            "homeCompetitor": {
+                "id": 1,
+                "name": "Home",
+                "score": 0,
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 10,
+                            "name": "Everson",
+                            "position": {"id": 1, "name": "Goalkeeper"},
+                            "statusText": "Starting",
+                            "stats": [
+                                {"type": 23, "name": "Goalkeeper Saves", "value": "2"},
+                            ],
+                        }
+                    ]
+                },
+            },
+            "awayCompetitor": {
+                "id": 2,
+                "name": "Away",
+                "score": 2,
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 20,
+                            "name": "Scorer One",
+                            "stats": [
+                                {"type": 4, "name": "Shots on target", "value": "1"},
+                            ],
+                        },
+                        {
+                            "id": 21,
+                            "name": "Scorer Two",
+                            "stats": [
+                                {"type": 4, "name": "Shots on target", "value": "1"},
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+
+        players = _extract_players_shots({}, game)
+        everson = next(player for player in players if player["jugador"] == "Everson")
+
+        self.assertEqual(everson["atajadas"], 0)
+        self.assertEqual(everson["minutos_atajadas"], [])
+
     def test_fills_missing_shot_on_target_minutes_from_shot_chart(self):
         game = {
             "chartEvents": {
