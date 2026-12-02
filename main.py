@@ -178,7 +178,7 @@ def _is_goal_event(ev: Dict[str, Any]) -> bool:
 
     tipos_de_gol = {1} if event_type_obj else {1, 2}
     return (not _is_own_goal_event(ev)) and (
-        any(word in texto for word in ("gol", "goal", "penalti", "penalty"))
+        any(word in texto for word in ("gol", "goal"))
         or ev_type in tipos_de_gol
     )
 

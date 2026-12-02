@@ -4,6 +4,38 @@ from main import _count_goals_by_player, _extract_players_shots
 
 
 class CountGoalsByPlayerTests(unittest.TestCase):
+    def test_does_not_count_missed_penalty_as_goal(self):
+        game = {
+            "events": [
+                {
+                    "playerId": 10,
+                    "eventType": {"id": 6, "name": "Penalty Miss"},
+                }
+            ],
+            "homeCompetitor": {"id": 30, "name": "Home", "lineups": {"members": []}},
+            "awayCompetitor": {
+                "id": 20,
+                "name": "Away",
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 10,
+                            "name": "Player",
+                            "stats": [
+                                {"type": 27, "name": "Goles", "value": "0"},
+                                {"type": 3, "name": "Total Remates", "value": "2"},
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+
+        players = _extract_players_shots({}, game)
+
+        self.assertEqual(len(players), 1)
+        self.assertEqual(players[0]["goles"], 0)
+
     def test_counts_penalty_goal_from_another_event_list(self):
         game = {
             "events": [
