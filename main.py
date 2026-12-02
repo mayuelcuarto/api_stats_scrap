@@ -167,6 +167,23 @@ def _is_own_goal_event(ev: Dict[str, Any]) -> bool:
         )
     )
 
+def _is_disallowed_goal_event(ev: Dict[str, Any]) -> bool:
+    texto = _event_text(ev).replace("-", " ")
+    return any(
+        phrase in texto
+        for phrase in (
+            "gol anulado",
+            "gol invalidado",
+            "gol cancelado",
+            "goal disallowed",
+            "disallowed goal",
+            "goal canceled",
+            "goal cancelled",
+            "goal overturned",
+            "goal ruled out",
+        )
+    )
+
 def _is_goal_event(ev: Dict[str, Any]) -> bool:
     texto = _event_text(ev)
     raw_type = ev.get("type")
@@ -177,7 +194,7 @@ def _is_goal_event(ev: Dict[str, Any]) -> bool:
     ev_type = _parse_int(raw_type, -1)
 
     tipos_de_gol = {1} if event_type_obj else {1, 2}
-    return (not _is_own_goal_event(ev)) and (
+    return not _is_own_goal_event(ev) and not _is_disallowed_goal_event(ev) and (
         any(word in texto for word in ("gol", "goal"))
         or ev_type in tipos_de_gol
     )

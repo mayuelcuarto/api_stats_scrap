@@ -4,6 +4,18 @@ from main import _count_goals_by_player, _extract_players_shots
 
 
 class CountGoalsByPlayerTests(unittest.TestCase):
+    def test_does_not_count_disallowed_goal(self):
+        game = {
+            "events": [
+                {
+                    "playerId": 10,
+                    "eventType": {"id": 11, "name": "Gol anulado"},
+                }
+            ]
+        }
+
+        self.assertEqual(_count_goals_by_player(game), {})
+
     def test_does_not_count_missed_penalty_as_goal(self):
         game = {
             "events": [
