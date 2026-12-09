@@ -909,6 +909,11 @@ def _extract_players_shots(
     minutos_asistencias_por_evento = _get_assist_minutes_by_player(game, play_by_play)
     minutos_atajadas_por_evento = _get_save_minutes_by_player(game, play_by_play)
     atajadas_esperadas_por_portero = _get_expected_saves_by_goalkeeper(game)
+    ids_porteros = {
+        player_id
+        for player_ids in _get_goalkeepers_by_team(game).values()
+        for player_id in player_ids
+    }
 
     stat_map: Dict[int, str] = {}
     for stat_type in game.get("statTypes", []):
@@ -1011,7 +1016,7 @@ def _extract_players_shots(
                     remates_al_arco = _parse_int(raw_val, 0)
                 elif any(k in label for k in ("total remates", "total shots")) or label in {"remates", "shots"}:
                     remates_totales = _parse_int(raw_val, 0)
-                elif _es_estadistica_atajadas(label):
+                elif _es_estadistica_atajadas(label) and str(jugador_id) in ids_porteros:
                     atajadas = _parse_int(raw_val, 0)
                     tiene_estadistica_atajadas = True
                     tenia_atajadas_positivas = tenia_atajadas_positivas or atajadas > 0

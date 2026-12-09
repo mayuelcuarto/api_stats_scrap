@@ -407,6 +407,81 @@ class CountGoalsByPlayerTests(unittest.TestCase):
         self.assertEqual(everson["atajadas"], 0)
         self.assertEqual(everson["minutos_atajadas"], [])
 
+    def test_ignores_goalkeeper_saves_stat_for_outfield_players(self):
+        game = {
+            "members": [
+                {"id": 10, "name": "Goalkeeper"},
+                {"id": 11, "name": "Outfield Player"},
+            ],
+            "statTypes": [{"id": 23, "name": "Salvadas de Portero"}],
+            "homeCompetitor": {
+                "id": 1,
+                "name": "Home",
+                "score": 0,
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 10,
+                            "name": "Goalkeeper",
+                            "position": {"id": 1, "name": "Goalkeeper"},
+                            "statusText": "Starting",
+                            "stats": [
+                                {"type": 30, "value": "90'"},
+                                {"type": 23, "value": "5"},
+                            ],
+                        },
+                        {
+                            "id": 11,
+                            "name": "Outfield Player",
+                            "position": {"id": 2, "name": "Defender"},
+                            "statusText": "Starting",
+                            "stats": [
+                                {"type": 23, "value": "4"},
+                                {"type": 3, "name": "Total Shots", "value": "2"},
+                            ],
+                        },
+                    ]
+                },
+            },
+            "awayCompetitor": {
+                "id": 2,
+                "name": "Away",
+                "score": 0,
+                "lineups": {
+                    "members": [
+                        {
+                            "id": 20,
+                            "name": "Shooter",
+                            "stats": [{"type": 4, "name": "Shots on target", "value": "5"}],
+                        }
+                    ]
+                },
+            },
+        }
+
+        players = _extract_players_shots({}, game)
+        players_by_name = {player["jugador"]: player for player in players}
+
+        self.assertEqual(players_by_name["Outfield Player"]["atajadas"], 0)
+        self.assertEqual(players_by_name["Goalkeeper"]["atajadas"], 5)
+
+        play_by_play = {
+            "Messages": [
+                {
+                    "TypeName": "attempt saved",
+                    "Timeline": "68",
+                    "Comment": "Attempt saved by Outfield Player (Home).",
+                }
+            ]
+        }
+        players_with_event = _extract_players_shots({}, game, play_by_play)
+        outfield_player_with_event = next(
+            player for player in players_with_event if player["jugador"] == "Outfield Player"
+        )
+
+        self.assertEqual(outfield_player_with_event["atajadas"], 1)
+        self.assertEqual(outfield_player_with_event["minutos_atajadas"], ["68'"])
+
     def test_fills_missing_shot_on_target_minutes_from_shot_chart(self):
         game = {
             "chartEvents": {
